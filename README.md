@@ -135,6 +135,55 @@ The AXL implementation under `axl/source` is a snapshot of the upstream Gensyn
 project, not original AgentMesh code. See [third-party notices](THIRD_PARTY_NOTICES.md)
 for provenance and the unresolved upstream licensing boundary.
 
+### Local AXL simulator
+
+Delegated-task development normally needs the optional AXL stack and several
+nodes. The opt-in simulator replaces that stack with a single local HTTP server
+that implements the `topology`, `send`, `recv`, and `a2a` endpoints used by
+[`lib/axl/client.ts`](./lib/axl/client.ts). Peers, inboxes, and scripted replies
+come from deterministic fixtures, and fixture execution never calls Stellar or a
+model provider.
+
+```bash
+pnpm axl:simulate
+# leave it running for manual multi-agent work
+pnpm axl:simulate -- --keep-alive
+```
+
+The demo selects an ephemeral port (`AXL_SIMULATOR_PORT` overrides it), prints a
+topology snapshot, exchanges a raw message, and runs the `analyze_token` and
+`score_risk` scripted replies. `pnpm test` includes an integration test that
+starts the simulator on an ephemeral port, covers delay, missing-peer, and
+disconnect behavior, and shuts it down without leaving a listener behind.
+
+## Operator settlement pause
+
+Operators can stop new Testnet settlements without stopping discovery, history,
+research, or risk scoring. The pause is server-side only and is checked twice:
+when a task is admitted to the settlement boundary and again immediately before
+the transaction is signed. Already-submitted transactions finish confirmation,
+and existing receipts are never removed or replayed.
+
+Configure the pause with either control:
+
+| Control | Behavior |
+| --- | --- |
+| `AGENTMESH_SETTLEMENT_PAUSED` | `true`/`1`/`yes`/`on` pauses; `false`/`0`/`no`/`off` or unset resumes. Read per settlement check; a change needs a server restart. |
+| `AGENTMESH_SETTLEMENT_PAUSE_FILE` | Path to a JSON file, defaulting to `.agentmesh/settlement-pause.json`. Re-read on every check, so edits apply without a restart. |
+
+The pause file shape is:
+
+```json
+{ "paused": true, "reason": "maintenance window" }
+```
+
+When the file exists it overrides the environment value. Invalid environment
+values and malformed pause files fail closed (paused). Paused execution requests
+remain queued with an explicit reason in the execution panel, while read-only
+task categories complete without a settlement attempt. The running state is
+available from `GET /settlement/pause` on the backend and through
+`GET /api/settlement/pause` in the web app.
+
 ## What the receipt proves
 
 The settlement envelope gives observers a narrow, independently checkable
@@ -160,6 +209,8 @@ protocol boundary, not a documentation disclaimer added after the fact.
 | `STELLAR_EXECUTION_DESTINATION` | Recipient G-address, set to the orchestrator account by bootstrap |
 | `STELLAR_EXECUTION_AMOUNT_XLM` | Payment amount, defaulting to `0.0000001` |
 | `STELLAR_HORIZON_URL` | Horizon endpoint, defaulting to public Stellar Testnet |
+| `AGENTMESH_SETTLEMENT_PAUSED` | Server-side pause for new settlements; unset or `false` allows them |
+| `AGENTMESH_SETTLEMENT_PAUSE_FILE` | Optional JSON pause file, defaulting to `.agentmesh/settlement-pause.json` |
 | `GROQ_API_KEY` or `ANTHROPIC_API_KEY` | LLM provider credentials for research and evaluation |
 | `BACKEND_URL` | Express base URL used by Next.js, defaulting to `http://localhost:4000` |
 
@@ -180,7 +231,8 @@ go test ./...
 | [`app/`](./app) | Next.js dashboard, agent directory, and task views |
 | [`server/`](./server) | Express workflow, task API, and event stream |
 | [`agents/`](./agents) | Research, risk, and execution skills and A2A processes |
-| [`lib/stellar/`](./lib/stellar) | Horizon-backed registry and signed settlement client |
+| [`lib/stellar/`](./lib/stellar) | Horizon-backed registry, settlement client, and operator pause guard |
+| [`lib/axl/`](./lib/axl) | AXL HTTP client and the local transport simulator |
 | [`axl/`](./axl) | AXL source and local mesh configuration |
 | [`scripts/`](./scripts) | Testnet bootstrap, identity verification, and mesh scripts |
 

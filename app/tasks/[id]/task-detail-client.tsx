@@ -28,6 +28,7 @@ import type {
   Task,
   TopologySnapshot,
 } from "@/lib/types";
+import type { SettlementPauseState } from "@/lib/stellar/settlement-pause";
 
 function Metric({
   label,
@@ -62,7 +63,11 @@ const STATUS_BADGE: Record<
   failed: { label: "Failed", variant: "danger" },
 };
 
-function getProgressMessage(task: Task, events: CoordinationEvent[]) {
+function getProgressMessage(
+  task: Task,
+  events: CoordinationEvent[],
+  settlementPause: SettlementPauseState | null
+) {
   switch (task.status) {
     case "submitted":
       return "Starting the workflow…";
@@ -81,7 +86,9 @@ function getProgressMessage(task: Task, events: CoordinationEvent[]) {
       return "Coordinating agents…";
     }
     case "execution-pending":
-      return "Waiting for Stellar Testnet confirmation…";
+      return settlementPause?.paused
+        ? "Settlement paused by the operator — waiting to resume…"
+        : "Waiting for Stellar Testnet confirmation…";
     default:
       return null;
   }
@@ -98,12 +105,14 @@ export function TaskDetailClient({
 }) {
   const [live, setLive] = useState({ task: initialTask, events: initialEvents, execution: initialExecution });
   const [topology, setTopology] = useState<TopologySnapshot | null>(null);
+  const [settlementPause, setSettlementPause] =
+    useState<SettlementPauseState | null>(null);
   // Polling takes over when its event history catches up to the stream.
   const snapshot = live.events.length > initialEvents.length
     ? live
     : { task: initialTask, events: initialEvents, execution: initialExecution };
   const { task, events, execution } = snapshot;
-  const progressMessage = getProgressMessage(task, events);
+  const progressMessage = getProgressMessage(task, events, settlementPause);
   const isRunning = progressMessage !== null;
 
   /* SSE subscription for real-time coordination events */
@@ -135,6 +144,22 @@ export function TaskDetailClient({
           }
           if (event.type === "execution.requested")
             next.status = "execution-pending";
+          if (event.type === "execution.paused") {
+            next.status = "execution-pending";
+            const d = event.data as Record<string, unknown> | undefined;
+            const reason =
+              (d?.reason as string | undefined) ??
+              "Settlement paused by the operator";
+            nextExecution = {
+              taskId: task.id,
+              operationId: "settlement-paused",
+              status: "queued",
+              chain: "stellar-testnet",
+              startedAt: event.timestamp,
+              logs: [`Settlement pause: ${reason}`],
+              blockedReason: reason,
+            };
+          }
           if (event.type === "execution.confirmed") {
             next.status = "execution-complete";
             const d = event.data as Record<string, unknown> | undefined;
@@ -176,6 +201,22 @@ export function TaskDetailClient({
 
     return () => es.close();
   }, [task.id, isRunning]);
+
+  /* Poll the operator pause state so the panel reflects live configuration */
+  useEffect(() => {
+    async function fetchSettlementPause() {
+      try {
+        const res = await fetch("/api/settlement/pause", { cache: "no-store" });
+        if (!res.ok) return;
+        setSettlementPause(await res.json());
+      } catch {
+        /* ignore */
+      }
+    }
+    fetchSettlementPause();
+    const t = setInterval(fetchSettlementPause, 15_000);
+    return () => clearInterval(t);
+  }, []);
 
   /* Poll AXL topology every 5s */
   useEffect(() => {
@@ -300,7 +341,11 @@ export function TaskDetailClient({
             animate={{ opacity: 1, x: 0 }}
             transition={{ duration: 0.45, delay: 0.15 }}
           >
-            <ExecutionPanel execution={execution} taskStatus={task.status} />
+              <ExecutionPanel
+                execution={execution}
+                taskStatus={task.status}
+                settlementPause={settlementPause}
+              />
           </motion.div>
 
           <motion.div

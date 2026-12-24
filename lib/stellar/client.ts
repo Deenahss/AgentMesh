@@ -8,8 +8,36 @@ import {
   Operation,
   StrKey,
   TransactionBuilder,
+  type Transaction,
+  type TransactionSource,
 } from "@stellar/stellar-sdk";
 import { STELLAR_TESTNET } from "./config";
+import {
+  assertSettlementAllowed,
+  readSettlementPause,
+  type SettlementPauseState,
+} from "./settlement-pause";
+
+export type SettlementSigner = {
+  publicKey(): string;
+  sign(transaction: Transaction): void;
+};
+
+export type SettlementHorizon = {
+  loadAccount(publicKey: string): Promise<TransactionSource>;
+  fetchBaseFee(): Promise<number>;
+  submitTransaction(transaction: Transaction): Promise<{
+    hash: string;
+    ledger: number;
+    successful: boolean;
+  }>;
+};
+
+export type StellarClientOptions = {
+  server?: SettlementHorizon;
+  signer?: SettlementSigner;
+  pause?: () => SettlementPauseState;
+};
 
 export type SettlementRequest = {
   taskId: string;
@@ -33,15 +61,29 @@ export type SettlementResult = {
 };
 
 export class StellarTestnetClient {
-  private readonly server: Horizon.Server;
-  private readonly signer: Keypair;
+  private readonly server: SettlementHorizon;
+  private readonly signer: SettlementSigner;
+  private readonly pauseReader: () => SettlementPauseState;
 
-  constructor(secret: string, horizonUrl = STELLAR_TESTNET.horizonUrl) {
-    if (!secret) {
-      throw new Error("STELLAR_EXECUTOR_SECRET is required for testnet execution");
+  constructor(
+    secret: string,
+    horizonUrl = STELLAR_TESTNET.horizonUrl,
+    options: StellarClientOptions = {}
+  ) {
+    if (options.signer) {
+      this.signer = options.signer;
+    } else {
+      if (!secret) {
+        throw new Error("STELLAR_EXECUTOR_SECRET is required for testnet execution");
+      }
+      const keypair = Keypair.fromSecret(secret);
+      this.signer = {
+        publicKey: () => keypair.publicKey(),
+        sign: (transaction) => transaction.sign(keypair),
+      };
     }
-    this.signer = Keypair.fromSecret(secret);
-    this.server = new Horizon.Server(horizonUrl);
+    this.server = options.server ?? new Horizon.Server(horizonUrl);
+    this.pauseReader = options.pause ?? readSettlementPause;
   }
 
   get publicKey(): string {
@@ -52,6 +94,8 @@ export class StellarTestnetClient {
     if (!StrKey.isValidEd25519PublicKey(request.destination)) {
       throw new Error("STELLAR_EXECUTION_DESTINATION must be a valid G... account");
     }
+
+    assertSettlementAllowed(this.pauseReader());
 
     const source = await this.server.loadAccount(this.publicKey);
     const baseFee = await this.server.fetchBaseFee();
@@ -97,7 +141,8 @@ export class StellarTestnetClient {
       .setTimeout(60)
       .build();
 
-    transaction.sign(this.signer);
+    assertSettlementAllowed(this.pauseReader());
+    this.signer.sign(transaction);
     const result = await this.server.submitTransaction(transaction);
     if (!result.successful) {
       throw new Error(`Stellar transaction ${result.hash} was not successful`);

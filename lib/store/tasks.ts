@@ -73,6 +73,9 @@ export function updateTaskFromEvent(event: CoordinationEvent): void {
     case "execution.requested":
       task.status = "execution-pending";
       break;
+    case "execution.paused":
+      task.status = "execution-pending";
+      break;
     case "execution.confirmed":
       if (event.data) {
         const d = event.data as Record<string, unknown>;

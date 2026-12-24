@@ -12,6 +12,11 @@ import type {
   TaskCreateInput,
 } from "@/lib/types";
 import { TaskCreateInputSchema } from "@/lib/types";
+import {
+  admitSettlement,
+  pausedExecutionResult,
+  readSettlementPause,
+} from "@/lib/stellar/settlement-pause";
 
 config({ path: ".env.local" });
 config();
@@ -46,6 +51,15 @@ function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
     record.events.push(full);
     record.task.updatedAt = full.timestamp;
     updateStatus(record.task, full);
+    if (full.type === "execution.paused" && full.data) {
+      const data = full.data as Record<string, unknown>;
+      record.execution = pausedExecutionResult(full.taskId, {
+        paused: true,
+        reason: String(data.reason ?? "Settlement paused by operator"),
+        source: (data.source as "environment" | "file" | "default") ?? "default",
+        checkedAt: String(data.checkedAt ?? full.timestamp),
+      });
+    }
     if (full.type === "execution.confirmed" && full.data) {
       const data = full.data as Record<string, unknown>;
       record.execution = {
@@ -92,6 +106,9 @@ function updateStatus(task: Task, event: CoordinationEvent): void {
     case "execution.requested":
       task.status = "execution-pending";
       break;
+    case "execution.paused":
+      task.status = "execution-pending";
+      break;
     case "execution.confirmed": {
       task.status = "execution-complete";
       const data = event.data as Record<string, unknown> | undefined;
@@ -119,6 +136,10 @@ function updateStatus(task: Task, event: CoordinationEvent): void {
 app.get("/health", (_req, res) =>
   res.json({ ok: true, network: "stellar-testnet", event: "Stellar Meridian 2026" })
 );
+
+app.get("/settlement/pause", (_req, res) => {
+  res.json(readSettlementPause());
+});
 
 app.get("/tasks", (_req, res) => {
   const tasks = [...store.values()]
@@ -282,6 +303,35 @@ async function runPipeline(taskId: string, task: Task): Promise<void> {
       fromAgent: evaluator.name,
       layer: "system",
       payloadPreview: "Task completed without settlement: risk policy rejected it",
+    });
+    return;
+  }
+
+  const admission = admitSettlement(task.category);
+  if (!admission.allowed) {
+    if (admission.kind === "read-only") {
+      emit({
+        taskId,
+        type: "task.completed",
+        fromAgent: evaluator.name,
+        layer: "system",
+        payloadPreview: "Read-only task complete: no settlement requested",
+      });
+      return;
+    }
+
+    const pause = admission.state;
+    emit({
+      taskId,
+      type: "execution.paused",
+      fromAgent: EXECUTOR,
+      layer: "stellar",
+      payloadPreview: `New settlements paused: ${pause.reason}`,
+      data: {
+        reason: pause.reason,
+        source: pause.source,
+        checkedAt: pause.checkedAt,
+      },
     });
     return;
   }

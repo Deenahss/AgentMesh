@@ -48,6 +48,7 @@ Because payment and audit operations share one envelope, Stellar&apos;s transact
 - Every execution explicitly uses `Networks.TESTNET`.
 - Public keys are validated with Stellar StrKey before transaction construction.
 - Horizon provides sequence numbers and fee data immediately before signing.
+- The operator pause is re-read at admission and immediately before signing; malformed pause configuration fails closed.
 - Mainnet is intentionally unsupported by the current client.
 
 ## Failure behavior
@@ -57,6 +58,8 @@ Because payment and audit operations share one envelope, Stellar&apos;s transact
 - Missing or invalid signing configuration fails before submission.
 - Horizon rejection produces an `execution.failed` event.
 - A rejected risk decision completes without a payment transaction.
+- An operator pause emits `execution.paused`, keeps the task pending with an explicit reason, and leaves receipts and in-flight submissions untouched.
+- The local AXL simulator is a development-only transport fixture and never executes Stellar or model calls.
 
 ## Deployment
 

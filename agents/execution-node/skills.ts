@@ -1,5 +1,9 @@
 import { StellarTestnetClient } from "@/lib/stellar/client";
-import { appendEvent, updateTaskFromEvent } from "@/lib/store/tasks";
+import {
+  pausedExecutionResult,
+  readSettlementPause,
+} from "@/lib/stellar/settlement-pause";
+import { appendEvent, updateTaskFromEvent, setExecution } from "@/lib/store/tasks";
 import bus from "@/lib/events/bus";
 import { nanoid } from "nanoid";
 import type { CoordinationEvent } from "@/lib/types";
@@ -20,10 +24,7 @@ function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
 export async function executeIntent(params: Record<string, unknown>): Promise<void> {
   const taskId = String(params.task_id ?? "unknown");
   const participants = ["research-alpha", "risk-sentinel", AGENT_NAME];
-  const client = new StellarTestnetClient(
-    process.env.STELLAR_EXECUTOR_SECRET ?? "",
-    process.env.STELLAR_HORIZON_URL
-  );
+  const pause = readSettlementPause();
 
   emit({
     taskId,
@@ -33,6 +34,23 @@ export async function executeIntent(params: Record<string, unknown>): Promise<vo
     payloadPreview: "Stellar account data role check PASSED: agent.role=evaluator",
   });
 
+  if (pause.paused) {
+    emit({
+      taskId,
+      type: "execution.paused",
+      fromAgent: AGENT_NAME,
+      layer: "stellar",
+      payloadPreview: `New settlements paused: ${pause.reason}`,
+      data: {
+        reason: pause.reason,
+        source: pause.source,
+        checkedAt: pause.checkedAt,
+      },
+    });
+    setExecution(taskId, pausedExecutionResult(taskId, pause));
+    return;
+  }
+
   emit({
     taskId,
     type: "execution.requested",
@@ -41,6 +59,10 @@ export async function executeIntent(params: Record<string, unknown>): Promise<vo
     payloadPreview: "Signing Stellar Testnet XLM payment + SHA-256 audit data",
   });
 
+  const client = new StellarTestnetClient(
+    process.env.STELLAR_EXECUTOR_SECRET ?? "",
+    process.env.STELLAR_HORIZON_URL
+  );
   const result = await client.settleAndRecordAudit({
     taskId,
     destination: process.env.STELLAR_EXECUTION_DESTINATION ?? "",

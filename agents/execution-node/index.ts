@@ -3,6 +3,10 @@ import "dotenv/config";
 import { AgentRunner } from "@/agents/shared/runner";
 import { isAuthorizedEvaluator } from "@/agents/shared/auth-stellar";
 import { StellarTestnetClient } from "@/lib/stellar/client";
+import {
+  readSettlementPause,
+  SettlementPausedError,
+} from "@/lib/stellar/settlement-pause";
 import { env } from "@/agents/shared/env";
 
 const AGENT_NAME = "execution-node";
@@ -38,6 +42,28 @@ runner.skill("execute_intent", async (params, fromPeerId) => {
     return { status: "skipped", reason: "risk rejected" };
   }
 
+  const pause = readSettlementPause();
+  if (pause.paused) {
+    await runner["emit"]({
+      taskId,
+      type: "execution.paused",
+      fromAgent: AGENT_NAME,
+      layer: "stellar",
+      payloadPreview: `New settlements paused: ${pause.reason}`,
+      data: {
+        reason: pause.reason,
+        source: pause.source,
+        checkedAt: pause.checkedAt,
+      },
+    });
+    return {
+      status: "paused",
+      reason: pause.reason,
+      taskId,
+      network: "stellar-testnet",
+    };
+  }
+
   runSettlement(taskId, params).catch((error) => {
     console.error("[execution-node] Stellar background execution failed:", error);
   });
@@ -45,10 +71,22 @@ runner.skill("execute_intent", async (params, fromPeerId) => {
 });
 
 async function runSettlement(taskId: string, params: Record<string, unknown>) {
-  const client = new StellarTestnetClient(
-    env.stellarExecutorSecret,
-    env.stellarHorizonUrl
-  );
+  const pause = readSettlementPause();
+  if (pause.paused) {
+    await runner["emit"]({
+      taskId,
+      type: "execution.paused",
+      fromAgent: AGENT_NAME,
+      layer: "stellar",
+      payloadPreview: `New settlements paused: ${pause.reason}`,
+      data: {
+        reason: pause.reason,
+        source: pause.source,
+        checkedAt: pause.checkedAt,
+      },
+    });
+    return;
+  }
 
   await runner["emit"]({
     taskId,
@@ -59,6 +97,10 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
   });
 
   try {
+    const client = new StellarTestnetClient(
+      env.stellarExecutorSecret,
+      env.stellarHorizonUrl
+    );
     const result = await client.settleAndRecordAudit({
       taskId,
       destination: env.stellarExecutionDestination,
@@ -111,6 +153,21 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
       },
     });
   } catch (error) {
+    if (error instanceof SettlementPausedError) {
+      await runner["emit"]({
+        taskId,
+        type: "execution.paused",
+        fromAgent: AGENT_NAME,
+        layer: "stellar",
+        payloadPreview: `New settlements paused: ${error.state.reason}`,
+        data: {
+          reason: error.state.reason,
+          source: error.state.source,
+          checkedAt: error.state.checkedAt,
+        },
+      });
+      return;
+    }
     await runner["emit"]({
       taskId,
       type: "execution.failed",

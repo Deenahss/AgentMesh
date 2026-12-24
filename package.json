@@ -13,7 +13,7 @@
     "server:start": "tsx -r tsconfig-paths/register server/index.ts",
     "server:dev": "tsx watch -r tsconfig-paths/register server/index.ts",
     "lint": "eslint",
-    "test": "tsx --test lib/stellar/client.test.ts",
+    "test": "tsx --test lib/stellar/client.test.ts lib/stellar/settlement-pause.test.ts lib/axl/simulator.test.ts",
     "typecheck": "tsc --noEmit",
     "agents:research": "tsx watch agents/research-alpha/index.ts",
     "agents:risk": "tsx watch agents/risk-sentinel/index.ts",
@@ -23,7 +23,8 @@
     "axl:verify": "bash scripts/verify-topology.sh",
     "stellar:bootstrap": "tsx scripts/bootstrap-stellar-testnet.ts",
     "stellar:verify": "tsx scripts/verify-stellar-testnet.ts",
-    "stack:up": "bash scripts/start-axl.sh && pnpm agents:all"
+    "stack:up": "bash scripts/start-axl.sh && pnpm agents:all",
+    "axl:simulate": "tsx scripts/axl-simulator.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.91.1",

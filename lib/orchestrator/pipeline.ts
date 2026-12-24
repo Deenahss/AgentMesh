@@ -6,7 +6,11 @@
  */
 import { discoverAgents } from "@/lib/stellar/registry";
 import { AXLClient } from "@/lib/axl/client";
-import { appendEvent, updateTaskFromEvent, getTask } from "@/lib/store/tasks";
+import { appendEvent, updateTaskFromEvent, getTask, setExecution } from "@/lib/store/tasks";
+import {
+  admitSettlement,
+  pausedExecutionResult,
+} from "@/lib/stellar/settlement-pause";
 import bus from "@/lib/events/bus";
 import { nanoid } from "nanoid";
 import type { Agent, CoordinationEvent } from "@/lib/types";
@@ -23,6 +27,45 @@ function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
   appendEvent(full);
   updateTaskFromEvent(full);
   bus.publish(full);
+}
+
+/**
+ * Admission check at the settlement boundary. Returns true when the caller
+ * must stop before dispatching execution.
+ */
+function blockSettlementIfNeeded(
+  taskId: string,
+  category: string,
+  fromAgent: string
+): boolean {
+  const admission = admitSettlement(category);
+  if (admission.allowed) return false;
+
+  if (admission.kind === "read-only") {
+    emit({
+      taskId,
+      type: "task.completed",
+      layer: "system",
+      payloadPreview: "Read-only task complete: no settlement requested",
+    });
+    return true;
+  }
+
+  const pause = admission.state;
+  emit({
+    taskId,
+    type: "execution.paused",
+    fromAgent,
+    layer: "stellar",
+    payloadPreview: `New settlements paused: ${pause.reason}`,
+    data: {
+      reason: pause.reason,
+      source: pause.source,
+      checkedAt: pause.checkedAt,
+    },
+  });
+  setExecution(taskId, pausedExecutionResult(taskId, pause));
+  return true;
 }
 
 async function axlAvailable(): Promise<boolean> {
@@ -201,6 +244,8 @@ async function runViaAXL(
     return;
   }
 
+  if (blockSettlementIfNeeded(taskId, task.category, ORCHESTRATOR_AGENT)) return;
+
   emit({
     taskId,
     type: "axl.send",
@@ -317,6 +362,8 @@ async function runDirect(
     emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Task completed: no-go decision from risk-sentinel" });
     return;
   }
+
+  if (blockSettlementIfNeeded(taskId, task.category, ORCHESTRATOR_AGENT)) return;
 
   /* ── Execution ── */
   emit({

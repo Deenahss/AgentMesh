@@ -5,6 +5,7 @@ import {
   ArrowRight,
   CheckCircle2,
   CircleDot,
+  Clock,
   Orbit,
   Network,
   XCircle,
@@ -28,6 +29,7 @@ const TYPE_ICON: Partial<
   Record<CoordinationEvent["type"], React.ComponentType<{ className?: string }>>
 > = {
   "execution.confirmed": CheckCircle2,
+  "execution.paused": Clock,
   "task.completed": CheckCircle2,
   "execution.failed": XCircle,
   "audit.recorded": Sparkles,

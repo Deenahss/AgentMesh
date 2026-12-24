@@ -81,6 +81,7 @@ export const CoordinationEventTypeSchema = z.enum([
   "skill.responded",
   "stellar.authorized",
   "execution.requested",
+  "execution.paused",
   "execution.confirmed",
   "execution.failed",
   "audit.recorded",
@@ -125,6 +126,7 @@ export const ExecutionResultSchema = z.object({
   completedAt: z.string().optional(),
   logs: z.array(z.string()).default([]),
   errorMessage: z.string().optional(),
+  blockedReason: z.string().optional(),
 });
 export type ExecutionResult = z.infer<typeof ExecutionResultSchema>;
 
