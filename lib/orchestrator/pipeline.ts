@@ -5,15 +5,21 @@
  * Fallback: direct skill invocation (real LLM + Stellar Testnet, no AXL transport)
  */
 import { discoverAgents } from "@/lib/stellar/registry";
+import { selectAgentForSkill, type SkillSelectionRejection } from "@/lib/skills/dispatch";
 import { AXLClient } from "@/lib/axl/client";
-import { appendEvent, updateTaskFromEvent, getTask, setExecution } from "@/lib/store/tasks";
-import {
-  admitSettlement,
-  pausedExecutionResult,
-} from "@/lib/stellar/settlement-pause";
+import { appendEvent, getTask } from "@/lib/store/tasks";
 import bus from "@/lib/events/bus";
+import {
+  describeRiskOutcome,
+  failedEvaluation,
+  readRiskEvaluation,
+  settleIfApproved,
+  type ApprovedEvaluation,
+  type RiskEvaluation,
+} from "@/lib/risk/policy";
 import { nanoid } from "nanoid";
 import type { Agent, CoordinationEvent } from "@/lib/types";
+import { validateTokenResearch } from "@/lib/research/findings";
 
 const ORCHESTRATOR_AGENT = "orchestrator";
 const ORCHESTRATOR_AXL_PORT = 9002;
@@ -25,47 +31,36 @@ function emit(event: Omit<CoordinationEvent, "id" | "timestamp">): void {
     timestamp: new Date().toISOString(),
   };
   appendEvent(full);
-  updateTaskFromEvent(full);
   bus.publish(full);
 }
 
-/**
- * Admission check at the settlement boundary. Returns true when the caller
- * must stop before dispatching execution.
- */
-function blockSettlementIfNeeded(
+/** Put the validated outcome on the timeline and settle only if approved. */
+async function applyRiskDecision(
   taskId: string,
-  category: string,
-  fromAgent: string
-): boolean {
-  const admission = admitSettlement(category);
-  if (admission.allowed) return false;
-
-  if (admission.kind === "read-only") {
-    emit({
-      taskId,
-      type: "task.completed",
-      layer: "system",
-      payloadPreview: "Read-only task complete: no settlement requested",
-    });
-    return true;
-  }
-
-  const pause = admission.state;
+  sentinel: Agent,
+  risk: RiskEvaluation,
+  settle: (approved: ApprovedEvaluation) => Promise<void>,
+): Promise<void> {
   emit({
     taskId,
-    type: "execution.paused",
-    fromAgent,
-    layer: "stellar",
-    payloadPreview: `New settlements paused: ${pause.reason}`,
-    data: {
-      reason: pause.reason,
-      source: pause.source,
-      checkedAt: pause.checkedAt,
+    type: "skill.responded",
+    fromAgent: sentinel.name,
+    skill: "score_risk",
+    layer: "gensyn",
+    payloadPreview: describeRiskOutcome(risk),
+    data: risk,
+  });
+
+  await settleIfApproved(risk, {
+    settle,
+    blocked: (blocked) => {
+      emit({ taskId, type: "execution.failed", fromAgent: sentinel.name, layer: "stellar", payloadPreview: describeRiskOutcome(blocked) });
+      // A failed evaluation leaves the task failed; a valid "no" completes it.
+      if (blocked.status === "evaluated") {
+        emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Task completed: no-go decision from risk-sentinel" });
+      }
     },
   });
-  setExecution(taskId, pausedExecutionResult(taskId, pause));
-  return true;
 }
 
 async function axlAvailable(): Promise<boolean> {
@@ -107,20 +102,46 @@ export async function runTaskPipeline(taskId: string): Promise<void> {
     return;
   }
 
-  const researcher = agents.find((a) => a.role === "researcher");
-  const sentinel = agents.find((a) => a.role === "evaluator");
-  const executor = agents.find((a) => a.role === "executor");
+  const researcherSelection = selectAgentForSkill(agents, "analyze_token");
+  const sentinelSelection = selectAgentForSkill(agents, "score_risk");
+  const executorSelection = selectAgentForSkill(agents, "execute_intent");
 
-  if (!researcher || !sentinel || !executor) {
+  if (
+    !researcherSelection.ok ||
+    !sentinelSelection.ok ||
+    !executorSelection.ok
+  ) {
+    const failures: SkillSelectionRejection[] = [
+      researcherSelection,
+      sentinelSelection,
+      executorSelection,
+    ].filter((selection): selection is SkillSelectionRejection => !selection.ok);
+    const missingCapabilities = [
+      ...new Set(failures.flatMap((failure) => failure.missingCapabilities)),
+    ];
     emit({
       taskId,
       type: "execution.failed",
       fromAgent: ORCHESTRATOR_AGENT,
       layer: "stellar",
-      payloadPreview: "Missing required agents in the Stellar registry",
+      payloadPreview: `Missing required capabilities: ${missingCapabilities.join(", ") || "none"}`,
+      data: {
+        reason: failures[0].reason,
+        missingCapabilities,
+        failures: failures.map((failure) => ({
+          skill: failure.skill,
+          reason: failure.reason,
+          missingCapabilities: failure.missingCapabilities,
+          diagnostics: failure.diagnostics,
+        })),
+      },
     });
     return;
   }
+
+  const researcher = researcherSelection.agent;
+  const sentinel = sentinelSelection.agent;
+  const executor = executorSelection.agent;
 
   emit({
     taskId,
@@ -176,7 +197,9 @@ async function runViaAXL(
       category: task.category,
     }, 45_000);
     if (resp.error) throw new Error(resp.error.message);
-    researchResult = (resp.result as Record<string, unknown>) ?? {};
+    /* Delegated output is untrusted too: only validated findings may be
+       presented on the timeline or forwarded to risk scoring. */
+    researchResult = { ...validateTokenResearch(resp.result) };
     emit({
       taskId,
       type: "skill.responded",
@@ -192,7 +215,7 @@ async function runViaAXL(
       type: "execution.failed",
       fromAgent: researcher.name,
       layer: "gensyn",
-      payloadPreview: `research-alpha AXL error: ${err instanceof Error ? err.message : "connection failed"}`,
+      payloadPreview: err instanceof Error ? err.message : "research-alpha AXL error: connection failed",
     });
     return;
   }
@@ -209,73 +232,55 @@ async function runViaAXL(
     payloadPreview: `Forwarding findings to ${sentinel.name} for risk scoring`,
   });
 
-  let riskResult: Record<string, unknown>;
+  let risk: RiskEvaluation;
   try {
     const resp = await axl.sendA2A(sentinel.axlPeerId!, "score_risk", {
       task_id: taskId,
       findings: researchResult,
-      threshold: 6.0,
     }, 45_000);
     if (resp.error) throw new Error(resp.error.message);
-    riskResult = (resp.result as Record<string, unknown>) ?? {};
-    emit({
-      taskId,
-      type: "skill.responded",
-      fromAgent: sentinel.name,
-      skill: "score_risk",
-      layer: "gensyn",
-      payloadPreview: `Risk score: ${riskResult.risk_score ?? "?"}/10 — decision: ${riskResult.decision ?? "?"}`,
-      data: riskResult,
-    });
-  } catch (err) {
-    emit({
-      taskId,
-      type: "execution.failed",
-      fromAgent: sentinel.name,
-      layer: "gensyn",
-      payloadPreview: `risk-sentinel AXL error: ${err instanceof Error ? err.message : "connection failed"}`,
-    });
-    return;
+    risk = readRiskEvaluation(resp.result);
+  } catch {
+    // The peer's error text is untrusted and may carry provider output.
+    risk = failedEvaluation("evaluator_unavailable");
   }
 
-  if (riskResult.decision !== "approved") {
-    emit({ taskId, type: "execution.failed", fromAgent: sentinel.name, layer: "stellar", payloadPreview: `Risk rejected (score ${riskResult.risk_score}/10)` });
-    emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Task completed: no-go decision" });
-    return;
-  }
-
-  if (blockSettlementIfNeeded(taskId, task.category, ORCHESTRATOR_AGENT)) return;
-
-  emit({
-    taskId,
-    type: "axl.send",
-    fromAgent: ORCHESTRATOR_AGENT,
-    toAgent: executor.name,
-    toPeerId: executor.axlPeerId,
-    skill: "execute_intent",
-    layer: "gensyn",
-    payloadPreview: `Risk approved — dispatching to ${executor.name}`,
-  });
-
-  try {
-    const resp = await axl.sendA2A(executor.axlPeerId!, "execute_intent", {
-      task_id: taskId,
-      original_prompt: task.prompt,
-      risk_score: riskResult.risk_score,
-      risk_rationale: riskResult.rationale,
-      approved: true,
-      requesting_peer: sentinel.axlPeerId,
-    }, 120_000);
-    if (resp.error) throw new Error(resp.error.message);
-  } catch (err) {
+  await applyRiskDecision(taskId, sentinel, risk, async (approved) => {
+    if (task.category !== "execution-request") {
+      emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Read-only task completed without settlement" });
+      return;
+    }
     emit({
       taskId,
-      type: "execution.failed",
+      type: "axl.send",
       fromAgent: ORCHESTRATOR_AGENT,
-      layer: "stellar",
-      payloadPreview: err instanceof Error ? err.message : "Execution error",
+      toAgent: executor.name,
+      toPeerId: executor.axlPeerId,
+      skill: "execute_intent",
+      layer: "gensyn",
+      payloadPreview: `Risk approved — dispatching to ${executor.name}`,
     });
-  }
+
+    try {
+      const resp = await axl.sendA2A(executor.axlPeerId!, "execute_intent", {
+        task_id: taskId,
+        original_prompt: task.prompt,
+        risk_score: approved.risk_score,
+        risk_rationale: approved.rationale,
+        approved: true,
+        requesting_peer: sentinel.axlPeerId,
+      }, 120_000);
+      if (resp.error) throw new Error(resp.error.message);
+    } catch (err) {
+      emit({
+        taskId,
+        type: "execution.failed",
+        fromAgent: ORCHESTRATOR_AGENT,
+        layer: "stellar",
+        payloadPreview: err instanceof Error ? err.message : "Execution error",
+      });
+    }
+  });
 }
 
 async function runDirect(
@@ -318,7 +323,7 @@ async function runDirect(
       type: "execution.failed",
       fromAgent: researcher.name,
       layer: "gensyn",
-      payloadPreview: `research-alpha error: ${err instanceof Error ? err.message : "failed"}`,
+      payloadPreview: err instanceof Error ? err.message : "research-alpha error: failed",
     });
     return;
   }
@@ -334,64 +339,42 @@ async function runDirect(
     payloadPreview: `Forwarding findings to ${sentinel.name} for risk scoring`,
   });
 
-  let riskResult: Record<string, unknown>;
-  try {
-    riskResult = await scoreRisk({ task_id: taskId, findings: researchResult, threshold: 6.0 }) as Record<string, unknown>;
-    emit({
-      taskId,
-      type: "skill.responded",
-      fromAgent: sentinel.name,
-      skill: "score_risk",
-      layer: "gensyn",
-      payloadPreview: `Risk score: ${riskResult.risk_score ?? "?"}/10 — decision: ${riskResult.decision ?? "?"}`,
-      data: riskResult,
-    });
-  } catch (err) {
-    emit({
-      taskId,
-      type: "execution.failed",
-      fromAgent: sentinel.name,
-      layer: "gensyn",
-      payloadPreview: `risk-sentinel error: ${err instanceof Error ? err.message : "failed"}`,
-    });
-    return;
-  }
-
-  if (riskResult.decision !== "approved") {
-    emit({ taskId, type: "execution.failed", fromAgent: sentinel.name, layer: "stellar", payloadPreview: `Risk rejected (score ${riskResult.risk_score}/10 < 6.0 threshold)` });
-    emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Task completed: no-go decision from risk-sentinel" });
-    return;
-  }
-
-  if (blockSettlementIfNeeded(taskId, task.category, ORCHESTRATOR_AGENT)) return;
+  // scoreRisk reports provider and parsing problems as a failed evaluation.
+  const risk = await scoreRisk({ task_id: taskId, findings: researchResult });
 
   /* ── Execution ── */
-  emit({
-    taskId,
-    type: "skill.invoked",
-    fromAgent: ORCHESTRATOR_AGENT,
-    toAgent: executor.name,
-    skill: "execute_intent",
-    layer: "gensyn",
-    payloadPreview: `Risk approved (${riskResult.risk_score}/10) — invoking execute_intent`,
-  });
-
-  try {
-    await executeIntent({
-      task_id: taskId,
-      original_prompt: task.prompt,
-      risk_score: riskResult.risk_score,
-      risk_rationale: riskResult.rationale,
-      approved: true,
-      requesting_peer: sentinel.axlPeerId ?? "direct",
-    });
-  } catch (err) {
+  await applyRiskDecision(taskId, sentinel, risk, async (approved) => {
+    if (task.category !== "execution-request") {
+      emit({ taskId, type: "task.completed", layer: "system", payloadPreview: "Read-only task completed without settlement" });
+      return;
+    }
     emit({
       taskId,
-      type: "execution.failed",
-      fromAgent: executor.name,
-      layer: "stellar",
-      payloadPreview: err instanceof Error ? err.message : "Execution error",
+      type: "skill.invoked",
+      fromAgent: ORCHESTRATOR_AGENT,
+      toAgent: executor.name,
+      skill: "execute_intent",
+      layer: "gensyn",
+      payloadPreview: `Risk approved (${approved.risk_score}/10) — invoking execute_intent`,
     });
-  }
+
+    try {
+      await executeIntent({
+        task_id: taskId,
+        original_prompt: task.prompt,
+        risk_score: approved.risk_score,
+        risk_rationale: approved.rationale,
+        approved: true,
+        requesting_peer: sentinel.axlPeerId ?? "direct",
+      });
+    } catch (err) {
+      emit({
+        taskId,
+        type: "execution.failed",
+        fromAgent: executor.name,
+        layer: "stellar",
+        payloadPreview: err instanceof Error ? err.message : "Execution error",
+      });
+    }
+  });
 }

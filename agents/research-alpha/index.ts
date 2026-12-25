@@ -12,13 +12,14 @@ import "dotenv/config";
 import { AgentRunner } from "@/agents/shared/runner";
 import { AXLClient } from "@/lib/axl/client";
 import { discoverAgents } from "@/lib/stellar/registry";
+import { selectAgentForSkill } from "@/lib/skills/dispatch";
 import { analyzeToken, gatherContext } from "./skills";
 
 const AGENT_NAME = "research-alpha";
 const AXL_PORT = 9003;
 const A2A_PORT = 8003;
 
-const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT);
+const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT, "researcher");
 const axl = new AXLClient(AXL_PORT);
 
 /* Shared task context passed between skills when in a multi-step pipeline */
@@ -38,7 +39,25 @@ runner.skill("analyze_token", async (params, fromPeerId) => {
     payloadPreview: `Analyzing: ${params.prompt ?? params.token ?? "token opportunity"}`,
   });
 
-  const findings = await analyzeToken(params);
+  let findings;
+  try {
+    findings = await analyzeToken(params);
+  } catch (err) {
+    /* Missing/unusable evidence: report the failure on the timeline and
+       stop — never forward placeholder data to risk scoring. Rethrowing
+       also returns an A2A error to the delegating orchestrator. */
+    await runner["emit"]({
+      taskId: taskId ?? "unknown",
+      type: "execution.failed",
+      fromAgent: AGENT_NAME,
+      skill: "analyze_token",
+      layer: "gensyn",
+      payloadPreview:
+        err instanceof Error ? err.message : "Research failed: unknown error",
+      data: { error: err instanceof Error ? err.message : "unknown" },
+    });
+    throw err;
+  }
 
   await runner["emit"]({
     taskId: taskId ?? "unknown",
@@ -47,6 +66,7 @@ runner.skill("analyze_token", async (params, fromPeerId) => {
     skill: "analyze_token",
     layer: "gensyn",
     payloadPreview: `token:${findings.token} sentiment:${findings.sentiment} volatility:${findings.volatility24h}`,
+    data: { ...findings },
   });
 
   /* Forward to risk-sentinel over AXL */
@@ -72,7 +92,34 @@ runner.skill("gather_context", async (params, fromPeerId) => {
     payloadPreview: `Gathering context: ${params.prompt ?? "…"}`,
   });
 
-  return gatherContext(params);
+  let context;
+  try {
+    context = await gatherContext(params);
+  } catch (err) {
+    await runner["emit"]({
+      taskId: taskId ?? "unknown",
+      type: "execution.failed",
+      fromAgent: AGENT_NAME,
+      skill: "gather_context",
+      layer: "gensyn",
+      payloadPreview:
+        err instanceof Error ? err.message : "Research failed: unknown error",
+      data: { error: err instanceof Error ? err.message : "unknown" },
+    });
+    throw err;
+  }
+
+  await runner["emit"]({
+    taskId: taskId ?? "unknown",
+    type: "skill.responded",
+    fromAgent: AGENT_NAME,
+    skill: "gather_context",
+    layer: "gensyn",
+    payloadPreview: `topic:${context.topic}`,
+    data: { ...context },
+  });
+
+  return context;
 });
 
 async function forwardToRisk(
@@ -82,8 +129,15 @@ async function forwardToRisk(
 ) {
   try {
     const agents = await discoverAgents();
-    const riskAgent = agents.find((a) => a.role === "evaluator");
-    if (!riskAgent?.axlPeerId) {
+    const selection = selectAgentForSkill(agents, "score_risk");
+    if (!selection.ok) {
+      console.warn(
+        `[research-alpha] ${selection.message} (missing: ${selection.missingCapabilities.join(", ") || "none"}) — skipping forward`
+      );
+      return;
+    }
+    const riskAgent = selection.agent;
+    if (!riskAgent.axlPeerId) {
       console.warn("[research-alpha] No risk agent found — skipping forward");
       return;
     }

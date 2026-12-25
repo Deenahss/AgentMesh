@@ -91,7 +91,7 @@ function fromEnvironment(): SettlementPauseState {
   }
   return {
     paused: true,
-    reason: `Invalid ${SETTLEMENT_PAUSE_ENV} value ${JSON.stringify(raw)}; failing closed`,
+    reason: `Invalid ${SETTLEMENT_PAUSE_ENV} value; failing closed`,
     source: "environment",
     checkedAt: checkedNow(),
   };
@@ -111,9 +111,7 @@ export function readSettlementPause(): SettlementPauseState {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return fromEnvironment();
     return invalidFileState(
-      `Could not read settlement pause file ${file}: ${
-        error instanceof Error ? error.message : "unknown error"
-      }`
+      "Cannot read pause configuration. Settlement disabled."
     );
   }
 
@@ -122,7 +120,7 @@ export function readSettlementPause(): SettlementPauseState {
     parsed = JSON.parse(raw);
   } catch {
     return invalidFileState(
-      `Settlement pause file ${file} is not valid JSON; failing closed`
+      `Settlement pause file is not valid JSON; failing closed`
     );
   }
 
@@ -132,21 +130,14 @@ export function readSettlementPause(): SettlementPauseState {
     typeof (parsed as { paused?: unknown }).paused !== "boolean"
   ) {
     return invalidFileState(
-      `Settlement pause file ${file} must contain a boolean "paused" field; failing closed`
+      `Settlement pause file must contain a boolean "paused" field; failing closed`
     );
   }
 
   const entry = parsed as { paused: boolean; reason?: unknown };
-  const customReason =
-    typeof entry.reason === "string" && entry.reason.trim()
-      ? entry.reason.trim()
-      : undefined;
-
   return {
     paused: entry.paused,
-    reason:
-      customReason ??
-      (entry.paused ? "Paused by operator" : "Operator pause file is disabled"),
+    reason: entry.paused ? "Paused by operator" : "Not paused",
     source: "file",
     checkedAt: checkedNow(),
   };

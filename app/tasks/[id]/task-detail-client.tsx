@@ -18,9 +18,12 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { CoordinationTimeline } from "@/components/coordination-timeline";
+import type { SettlementPauseState } from "@/lib/stellar/settlement-pause";
 import { ExecutionPanel } from "@/components/execution-panel";
+import { ReportExportButton } from "@/components/report-export-button";
 import { TopologyWidget } from "@/components/topology-widget";
 import { cn, relativeTime } from "@/lib/utils";
+import { applyEvent } from "@/lib/tasks/projection";
 import { AGENT_MESH } from "@/lib/constants";
 import type {
   CoordinationEvent,
@@ -28,7 +31,6 @@ import type {
   Task,
   TopologySnapshot,
 } from "@/lib/types";
-import type { SettlementPauseState } from "@/lib/stellar/settlement-pause";
 
 function Metric({
   label,
@@ -63,11 +65,7 @@ const STATUS_BADGE: Record<
   failed: { label: "Failed", variant: "danger" },
 };
 
-function getProgressMessage(
-  task: Task,
-  events: CoordinationEvent[],
-  settlementPause: SettlementPauseState | null
-) {
+function getProgressMessage(task: Task, events: CoordinationEvent[]) {
   switch (task.status) {
     case "submitted":
       return "Starting the workflow…";
@@ -86,9 +84,7 @@ function getProgressMessage(
       return "Coordinating agents…";
     }
     case "execution-pending":
-      return settlementPause?.paused
-        ? "Settlement paused by the operator — waiting to resume…"
-        : "Waiting for Stellar Testnet confirmation…";
+      return "Waiting for Stellar Testnet confirmation…";
     default:
       return null;
   }
@@ -98,22 +94,24 @@ export function TaskDetailClient({
   task: initialTask,
   events: initialEvents,
   execution: initialExecution,
+  onRevision,
 }: {
   task: Task;
   events: CoordinationEvent[];
   execution: ExecutionResult | null;
+  onRevision: (revision: number | undefined) => void;
 }) {
   const [live, setLive] = useState({ task: initialTask, events: initialEvents, execution: initialExecution });
   const [topology, setTopology] = useState<TopologySnapshot | null>(null);
-  const [settlementPause, setSettlementPause] =
-    useState<SettlementPauseState | null>(null);
   // Polling takes over when its event history catches up to the stream.
   const snapshot = live.events.length > initialEvents.length
     ? live
     : { task: initialTask, events: initialEvents, execution: initialExecution };
   const { task, events, execution } = snapshot;
-  const progressMessage = getProgressMessage(task, events, settlementPause);
+  const progressMessage = getProgressMessage(task, events);
   const isRunning = progressMessage !== null;
+
+  useEffect(() => onRevision(task.revision), [onRevision, task.revision]);
 
   /* SSE subscription for real-time coordination events */
   useEffect(() => {
@@ -124,76 +122,7 @@ export function TaskDetailClient({
     es.onmessage = (e) => {
       try {
         const event: CoordinationEvent = JSON.parse(e.data);
-        setLive((previous) => {
-          if (previous.events.some((entry) => entry.id === event.id)) return previous;
-
-          const next = { ...previous.task, updatedAt: event.timestamp };
-          let nextExecution = previous.execution;
-          if (event.type === "discovery.completed" && next.status === "submitted")
-            next.status = "discovering";
-          if (
-            event.type === "skill.invoked" &&
-            (next.status === "submitted" || next.status === "discovering")
-          )
-            next.status = "coordinating";
-          if (event.type === "skill.responded" && event.skill === "score_risk" && event.data) {
-            const d = event.data as Record<string, unknown>;
-            if (d.risk_score !== undefined) next.riskScore = d.risk_score as number;
-            if (d.decision === "approved" || d.decision === "rejected") next.riskDecision = d.decision;
-            if (d.rationale) next.finalSummary = d.rationale as string;
-          }
-          if (event.type === "execution.requested")
-            next.status = "execution-pending";
-          if (event.type === "execution.paused") {
-            next.status = "execution-pending";
-            const d = event.data as Record<string, unknown> | undefined;
-            const reason =
-              (d?.reason as string | undefined) ??
-              "Settlement paused by the operator";
-            nextExecution = {
-              taskId: task.id,
-              operationId: "settlement-paused",
-              status: "queued",
-              chain: "stellar-testnet",
-              startedAt: event.timestamp,
-              logs: [`Settlement pause: ${reason}`],
-              blockedReason: reason,
-            };
-          }
-          if (event.type === "execution.confirmed") {
-            next.status = "execution-complete";
-            const d = event.data as Record<string, unknown> | undefined;
-            if (d?.txHash) next.executionTxHash = d.txHash as string;
-            if (d?.ledger) next.executionLedger = d.ledger as number;
-            nextExecution = {
-              taskId: task.id,
-              operationId: (d?.operationId as string) ?? "stellar-payment",
-              txHash: d?.txHash as string | undefined,
-              ledger: d?.ledger as number | undefined,
-              feeCharged: d?.feeCharged as string | undefined,
-              status: "succeeded",
-              logs: (d?.logs as string[]) ?? [],
-              chain: "stellar-testnet",
-              startedAt: event.timestamp,
-            };
-          }
-          if (event.type === "task.completed") {
-            next.status = "execution-complete";
-            const d = event.data as Record<string, unknown> | undefined;
-            if (d?.auditKey) next.auditKey = d.auditKey as string;
-          }
-          if (event.type === "audit.recorded") {
-            next.auditKey = event.payloadPreview?.split(" ")[0];
-          }
-          if (event.type === "execution.failed") next.status = "failed";
-          if (
-            event.fromAgent &&
-            !next.participants.includes(event.fromAgent)
-          ) {
-            next.participants = [...next.participants, event.fromAgent];
-          }
-          return { task: next, events: [...previous.events, event], execution: nextExecution };
-        });
+        setLive((previous) => applyEvent(previous, event));
       } catch {
         /* ignore malformed messages */
       }
@@ -202,6 +131,7 @@ export function TaskDetailClient({
     return () => es.close();
   }, [task.id, isRunning]);
 
+  const [settlementPause, setSettlementPause] = useState<SettlementPauseState | null>(null);
   /* Poll the operator pause state so the panel reflects live configuration */
   useEffect(() => {
     async function fetchSettlementPause() {
@@ -256,6 +186,12 @@ export function TaskDetailClient({
         <Separator orientation="vertical" className="h-4" />
         <span className="font-mono text-xs text-foreground-dim">{task.id}</span>
         <Badge variant={statusMeta.variant}>{statusMeta.label}</Badge>
+        <span className="flex flex-wrap items-center gap-2">
+          <ReportExportButton task={task} events={events} execution={execution} />
+          <Button asChild variant="ghost" size="sm">
+            <Link href="/reports/view">Open report viewer</Link>
+          </Button>
+        </span>
         <span className="ml-auto font-mono text-xs text-foreground-dim">
           {relativeTime(task.createdAt)}
         </span>
@@ -341,11 +277,7 @@ export function TaskDetailClient({
             animate={{ opacity: 1, x: 0 }}
             transition={{ duration: 0.45, delay: 0.15 }}
           >
-              <ExecutionPanel
-                execution={execution}
-                taskStatus={task.status}
-                settlementPause={settlementPause}
-              />
+            <ExecutionPanel settlementPause={settlementPause} execution={execution} taskStatus={task.status} />
           </motion.div>
 
           <motion.div
@@ -407,6 +339,13 @@ export function TaskDetailClient({
                 <h3 className="font-semibold text-foreground">{task.title}</h3>
               </div>
             </div>
+
+            {task.archivedAt && (
+              <p className="mb-6 text-sm text-foreground-muted">
+                History archived on {new Date(task.archivedAt).toLocaleString()} —
+                verbose event payloads pruned, audit receipt retained.
+              </p>
+            )}
 
             {task.finalSummary && (
               <p className="mb-6 text-sm leading-relaxed text-foreground-muted max-w-2xl">

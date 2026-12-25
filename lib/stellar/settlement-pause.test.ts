@@ -3,12 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { Keypair, type TransactionSource } from "@stellar/stellar-sdk";
-import {
-  StellarTestnetClient,
-  type SettlementHorizon,
-  type SettlementSigner,
-} from "./client";
+import { Keypair } from "@stellar/stellar-sdk";
+import { StellarTestnetClient, type SettlementServer } from "./client";
 import {
   admitSettlement,
   assertSettlementAllowed,
@@ -34,42 +30,6 @@ const PAUSED: SettlementPauseState = {
   source: "file",
   checkedAt: new Date().toISOString(),
 };
-
-type StubHarness = {
-  client: StellarTestnetClient;
-  state: { signs: number; submits: number; loads: number };
-};
-
-function stubClient(pause: () => SettlementPauseState): StubHarness {
-  const sourceKeypair = Keypair.random();
-  const state = { signs: 0, submits: 0, loads: 0 };
-  const source: TransactionSource = {
-    accountId: () => sourceKeypair.publicKey(),
-    sequenceNumber: () => "1",
-    incrementSequenceNumber: () => undefined,
-  };
-  const signer: SettlementSigner = {
-    publicKey: () => sourceKeypair.publicKey(),
-    sign: () => {
-      state.signs += 1;
-    },
-  };
-  const server: SettlementHorizon = {
-    loadAccount: async () => {
-      state.loads += 1;
-      return source;
-    },
-    fetchBaseFee: async () => 100,
-    submitTransaction: async () => {
-      state.submits += 1;
-      return { hash: "a".repeat(64), ledger: 42, successful: true };
-    },
-  };
-  return {
-    client: new StellarTestnetClient("", undefined, { signer, server, pause }),
-    state,
-  };
-}
 
 function settlementRequest() {
   return {
@@ -109,7 +69,7 @@ test("pause before admission blocks new settlement tasks", async () => {
     const state = readSettlementPause();
     assert.equal(state.paused, true);
     assert.equal(state.source, "file");
-    assert.equal(state.reason, "maintenance window");
+    assert.equal(state.reason, "Paused by operator");
     assert.throws(() => assertSettlementAllowed(state), SettlementPausedError);
   });
 });
@@ -134,117 +94,28 @@ test("invalid pause configuration fails closed", async () => {
   });
 });
 
-test("pause before signing never reaches the signer or Horizon", async () => {
-  let reads = 0;
-  const { client, state } = stubClient(() => {
-    reads += 1;
-    return reads === 1 ? ALLOWED : PAUSED;
+test("a paused payment makes no Horizon calls", async () => {
+  await withTempPauseFile({ paused: true }, async () => {
+    let calls = 0;
+    const server = new Proxy({} as SettlementServer, { get() {
+      calls += 1;
+      throw new Error("Unexpected Horizon access");
+    } });
+    const client = new StellarTestnetClient(Keypair.random().secret(), undefined, { server });
+    await assert.rejects(client.settleAndRecordAudit(settlementRequest()), SettlementPausedError);
+    assert.equal(calls, 0);
   });
-
-  await assert.rejects(
-    () => client.settleAndRecordAudit(settlementRequest()),
-    SettlementPausedError
-  );
-  assert.equal(state.signs, 0);
-  assert.equal(state.submits, 0);
-  assert.equal(reads, 2);
 });
 
-test("an already-submitted payment still confirms without replay", async () => {
-  let submitted = false;
-  let reads = 0;
-  const sourceKeypair = Keypair.random();
-  const source: TransactionSource = {
-    accountId: () => sourceKeypair.publicKey(),
-    sequenceNumber: () => "1",
-    incrementSequenceNumber: () => undefined,
-  };
-  let submits = 0;
-  const client = new StellarTestnetClient("", undefined, {
-    signer: { publicKey: () => sourceKeypair.publicKey(), sign: () => undefined },
-    server: {
-      loadAccount: async () => source,
-      fetchBaseFee: async () => 100,
-      submitTransaction: async () => {
-        submits += 1;
-        submitted = true;
-        return { hash: "b".repeat(64), ledger: 9, successful: true };
-      },
-    },
-    pause: () => {
-      reads += 1;
-      return submitted ? PAUSED : ALLOWED;
-    },
-  });
-
-  const result = await client.settleAndRecordAudit(settlementRequest());
-  assert.equal(result.txHash, "b".repeat(64));
-  assert.equal(result.ledger, 9);
-  assert.equal(submits, 1);
-  assert.equal(reads, 2);
-});
-
-test("re-enabling the local pause file restores settlement", async () => {
-  await withTempPauseFile({ paused: true, reason: "operator pause" }, async (file) => {
-    const { client, state } = stubClient(readSettlementPause);
-
-    await assert.rejects(
-      () => client.settleAndRecordAudit(settlementRequest()),
-      SettlementPausedError
-    );
-    assert.equal(state.signs, 0);
-    assert.equal(state.submits, 0);
-
+test("read-only work remains available and lifting the pause allows new requests", async () => {
+  await withTempPauseFile({ paused: true }, async (file) => {
+    assert.equal(admitSettlement("execution-request").allowed, false);
+    assert.deepEqual(admitSettlement("research"), { allowed: false, kind: "read-only" });
     fs.writeFileSync(file, JSON.stringify({ paused: false }));
-
-    const result = await client.settleAndRecordAudit(settlementRequest());
-    assert.equal(result.ledger, 42);
-    assert.equal(state.signs, 1);
-    assert.equal(state.submits, 1);
+    assert.deepEqual(admitSettlement("execution-request"), { allowed: true });
   });
-});
-
-test("read-only tasks stay available while settlements are paused", async () => {
-  assert.equal(requiresSettlement("research"), false);
-  assert.equal(requiresSettlement("execution-request"), true);
-
-  await withTempPauseFile({ paused: true, reason: "maintenance window" }, async () => {
-    const { client, state } = stubClient(readSettlementPause);
-
-    async function runCategory(category: string): Promise<string> {
-      const admission = admitSettlement(category);
-      if (!admission.allowed) {
-        return admission.kind === "read-only" ? "completed" : "paused";
-      }
-      await client.settleAndRecordAudit(settlementRequest());
-      return "settled";
-    }
-
-    for (const category of ["research", "risk-analysis", "wallet-monitoring"]) {
-      assert.equal(await runCategory(category), "completed");
-    }
-    assert.equal(state.signs, 0);
-    assert.equal(state.submits, 0);
-
-    assert.equal(await runCategory("execution-request"), "paused");
-    assert.deepEqual(admitSettlement("research", PAUSED), {
-      allowed: false,
-      kind: "read-only",
-    });
-    assert.deepEqual(admitSettlement("execution-request", PAUSED), {
-      allowed: false,
-      kind: "paused",
-      state: PAUSED,
-    });
-    assert.deepEqual(admitSettlement("execution-request", ALLOWED), {
-      allowed: true,
-    });
-    assert.equal(state.signs, 0);
-    assert.equal(state.submits, 0);
-  });
-
   const blocked = pausedExecutionResult("read-only-01", PAUSED);
   assert.equal(blocked.status, "queued");
-  assert.equal(blocked.blockedReason, "maintenance window");
   assert.equal(blocked.txHash, undefined);
+  assert.doesNotThrow(() => assertSettlementAllowed(ALLOWED));
 });

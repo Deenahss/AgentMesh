@@ -3,17 +3,14 @@ import "dotenv/config";
 import { AgentRunner } from "@/agents/shared/runner";
 import { isAuthorizedEvaluator } from "@/agents/shared/auth-stellar";
 import { StellarTestnetClient } from "@/lib/stellar/client";
-import {
-  readSettlementPause,
-  SettlementPausedError,
-} from "@/lib/stellar/settlement-pause";
 import { env } from "@/agents/shared/env";
+import { meetsRiskThreshold } from "@/lib/risk/policy";
 
 const AGENT_NAME = "execution-node";
 const AXL_PORT = 9005;
 const A2A_PORT = 8005;
 
-const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT);
+const runner = new AgentRunner(AGENT_NAME, AXL_PORT, A2A_PORT, "executor");
 
 runner.skill("execute_intent", async (params, fromPeerId) => {
   const taskId = String(params.task_id ?? "unknown");
@@ -38,30 +35,15 @@ runner.skill("execute_intent", async (params, fromPeerId) => {
     payloadPreview: "Stellar registry role check PASSED: evaluator",
   });
 
-  if (!params.approved) {
-    return { status: "skipped", reason: "risk rejected" };
-  }
-
-  const pause = readSettlementPause();
-  if (pause.paused) {
+  if (params.approved !== true || !meetsRiskThreshold(params.risk_score)) {
     await runner["emit"]({
       taskId,
-      type: "execution.paused",
+      type: "execution.failed",
       fromAgent: AGENT_NAME,
       layer: "stellar",
-      payloadPreview: `New settlements paused: ${pause.reason}`,
-      data: {
-        reason: pause.reason,
-        source: pause.source,
-        checkedAt: pause.checkedAt,
-      },
+      payloadPreview: "Settlement refused: no approved risk evaluation",
     });
-    return {
-      status: "paused",
-      reason: pause.reason,
-      taskId,
-      network: "stellar-testnet",
-    };
+    return { status: "skipped", reason: "risk rejected" };
   }
 
   runSettlement(taskId, params).catch((error) => {
@@ -71,22 +53,10 @@ runner.skill("execute_intent", async (params, fromPeerId) => {
 });
 
 async function runSettlement(taskId: string, params: Record<string, unknown>) {
-  const pause = readSettlementPause();
-  if (pause.paused) {
-    await runner["emit"]({
-      taskId,
-      type: "execution.paused",
-      fromAgent: AGENT_NAME,
-      layer: "stellar",
-      payloadPreview: `New settlements paused: ${pause.reason}`,
-      data: {
-        reason: pause.reason,
-        source: pause.source,
-        checkedAt: pause.checkedAt,
-      },
-    });
-    return;
-  }
+  const client = new StellarTestnetClient(
+    env.stellarExecutorSecret,
+    env.stellarHorizonUrl
+  );
 
   await runner["emit"]({
     taskId,
@@ -97,10 +67,6 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
   });
 
   try {
-    const client = new StellarTestnetClient(
-      env.stellarExecutorSecret,
-      env.stellarHorizonUrl
-    );
     const result = await client.settleAndRecordAudit({
       taskId,
       destination: env.stellarExecutionDestination,
@@ -122,6 +88,11 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
         txHash: result.txHash,
         ledger: result.ledger,
         feeCharged: result.feeCharged,
+        auditKey: result.auditKey,
+        sourceAccount: result.sourceAccount,
+        destinationAccount: result.destinationAccount,
+        amountXlm: result.amountXlm,
+        participants: ["research-alpha", "risk-sentinel", AGENT_NAME],
         status: "succeeded",
         logs: [
           `payment ${result.amountXlm} XLM`,
@@ -153,21 +124,6 @@ async function runSettlement(taskId: string, params: Record<string, unknown>) {
       },
     });
   } catch (error) {
-    if (error instanceof SettlementPausedError) {
-      await runner["emit"]({
-        taskId,
-        type: "execution.paused",
-        fromAgent: AGENT_NAME,
-        layer: "stellar",
-        payloadPreview: `New settlements paused: ${error.state.reason}`,
-        data: {
-          reason: error.state.reason,
-          source: error.state.source,
-          checkedAt: error.state.checkedAt,
-        },
-      });
-      return;
-    }
     await runner["emit"]({
       taskId,
       type: "execution.failed",
